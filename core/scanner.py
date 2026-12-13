@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 from config import SKIP_DIR_NAMES, SUPPORTED_EXTENSIONS
-from utils.file_utils import is_hidden_or_system, is_symlink_or_reparse, is_temp_office_file, normalize_path
+from utils.file_utils import is_hidden_or_system, is_temp_office_file, normalize_path
 
 
 @dataclass(slots=True)
@@ -57,8 +57,6 @@ class FileScanner:
     def should_skip_dir(self, path: Path) -> bool:
         name = path.name.lower().strip()
         if name in SKIP_DIR_NAMES:
-            return True
-        if is_symlink_or_reparse(path):
             return True
         if is_hidden_or_system(path):
             return True

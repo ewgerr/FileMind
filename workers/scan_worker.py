@@ -5,9 +5,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QMutex, QObject, QThread, Signal
 
+from config import DB_PATH
 from core.classifier import Classifier
 from core.parser import DocumentParser
 from core.scanner import FileScanner, ScannerControl
+from database.connection import DatabaseConnection
 from database.repository import Repository
 from utils.logger import get_logger
 
@@ -30,6 +32,10 @@ class ScanWorker(QThread):
         self._mutex = QMutex()
 
     def run(self) -> None:
+        thread_conn = DatabaseConnection(DB_PATH).connect()
+        repository = Repository(thread_conn)
+        classifier = Classifier(repository)
+
         stats = {
             "scanned_files": 0,
             "indexed_files": 0,
@@ -38,7 +44,7 @@ class ScanWorker(QThread):
         }
         seen: set[str] = set()
 
-        scan_id = self.repository.start_scan_history([str(r) for r in self.roots])
+        scan_id = repository.start_scan_history([str(r) for r in self.roots])
         self.status.emit("Сканування розпочато")
 
         try:
@@ -56,7 +62,7 @@ class ScanWorker(QThread):
                     continue
 
                 seen.add(normalized)
-                existing = self.repository.get_document_by_path(normalized)
+                existing = repository.get_document_by_path(normalized)
 
                 try:
                     st = path.stat()
@@ -74,18 +80,18 @@ class ScanWorker(QThread):
 
                 try:
                     rec, parse_status = self.parser.parse(path)
-                    fulltext_enabled = self.repository.get_setting("full_text_indexing", "1") == "1"
+                    fulltext_enabled = repository.get_setting("full_text_indexing", "1") == "1"
                     if not fulltext_enabled:
                         rec.content_text = ""
-                    cat_name = self.classifier.categorize(rec.file_name, rec.path, rec.content_text)
-                    cat_row = self.repository.conn.execute(
+                    cat_name = classifier.categorize(rec.file_name, rec.path, rec.content_text)
+                    cat_row = repository.conn.execute(
                         "SELECT id FROM categories WHERE name = ?",
                         (cat_name,),
                     ).fetchone()
                     rec.category_id = cat_row[0] if cat_row else None
                     rec.status = parse_status
 
-                    doc_id = self.repository.upsert_document(rec)
+                    doc_id = repository.upsert_document(rec)
                     stats["indexed_files"] += 1
                     self.document_indexed.emit(
                         {
@@ -99,16 +105,18 @@ class ScanWorker(QThread):
                     stats["failed_files"] += 1
                     self.log.exception("Помилка індексації %s: %s", path, exc)
 
-            self.repository.mark_missing_outside([str(r) for r in self.roots], seen)
+            repository.mark_missing_outside([str(r) for r in self.roots], seen)
             status = "stopped" if self.control.stopped else "success"
-            self.repository.finish_scan_history(scan_id, stats, status)
+            repository.finish_scan_history(scan_id, stats, status)
             self.status.emit("Сканування завершено" if status == "success" else "Сканування зупинено")
             self.finished_scan.emit(stats)
+            thread_conn.close()
         except Exception as exc:
             self.log.exception("Критична помилка сканування: %s", exc)
-            self.repository.finish_scan_history(scan_id, stats, "failed")
+            repository.finish_scan_history(scan_id, stats, "failed")
             self.status.emit("Сканування завершено з помилками")
             self.finished_scan.emit(stats)
+            thread_conn.close()
 
     def _on_progress(self, current_dir: str, found_count: int, elapsed: float) -> None:
         self.progress.emit(current_dir, found_count, elapsed)

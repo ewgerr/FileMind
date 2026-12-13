@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QMenu, QTableWidge
 
 class DocumentTable(QTableWidget):
     open_requested = Signal(dict)
+    preview_requested = Signal(dict)
     reveal_requested = Signal(dict)
     copy_requested = Signal(dict)
     favorite_requested = Signal(dict)
@@ -37,6 +38,7 @@ class DocumentTable(QTableWidget):
         self.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
+        self.cellClicked.connect(self._single_clicked)
         self.cellDoubleClicked.connect(self._double_clicked)
         self._rows_data: list[dict] = []
 
@@ -56,6 +58,10 @@ class DocumentTable(QTableWidget):
     def _double_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self._rows_data):
             self.open_requested.emit(self._rows_data[row])
+
+    def _single_clicked(self, row: int, _col: int) -> None:
+        if 0 <= row < len(self._rows_data):
+            self.preview_requested.emit(self._rows_data[row])
 
     def _show_context_menu(self, pos) -> None:
         row = self.rowAt(pos.y())
