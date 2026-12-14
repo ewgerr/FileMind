@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
 
 from config import DB_PATH
+from core.ai_assistant import LocalAIAssistant
 from core.classifier import Classifier
 from core.parser import DocumentParser
 from database.connection import DatabaseConnection
@@ -27,6 +29,10 @@ class IndexingWorker(QThread):
         thread_conn = DatabaseConnection(DB_PATH).connect()
         repository = Repository(thread_conn)
         classifier = Classifier(repository)
+        ai = LocalAIAssistant(repository)
+        tesseract_path = repository.get_setting("tesseract_path", "").strip()
+        if tesseract_path:
+            os.environ["FILEMIND_TESSERACT_CMD"] = tesseract_path
 
         try:
             if not self.path.exists():
@@ -45,7 +51,16 @@ class IndexingWorker(QThread):
             ).fetchone()
             rec.category_id = cat_row[0] if cat_row else None
             rec.status = parse_status
-            repository.upsert_document(rec)
+            doc_id = repository.upsert_document(rec)
+            existing_tags = repository.conn.execute(
+                "SELECT tags_text FROM documents WHERE id = ?",
+                (doc_id,),
+            ).fetchone()
+            has_tags = bool(existing_tags and (existing_tags["tags_text"] or "").strip())
+            if not has_tags and rec.content_text:
+                auto_tags = ai.extract_keywords(rec.content_text, top_n=8)
+                if auto_tags:
+                    repository.update_document_tags(doc_id, auto_tags)
             self.finished_index.emit(True)
             thread_conn.close()
         except Exception as exc:

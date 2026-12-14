@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCharts import QChart, QChartView, QPieSeries
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
 
 
@@ -8,6 +9,13 @@ class DashboardPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.layout = QVBoxLayout(self)
+
+        header = QLabel("Ласкаво просимо у FileMind")
+        header.setStyleSheet("font-size: 20pt; font-weight: 700;")
+        subtitle = QLabel("Інтелектуальний локальний каталог ваших документів")
+        subtitle.setStyleSheet("color: #94A3B8; font-size: 10pt;")
+        self.layout.addWidget(header)
+        self.layout.addWidget(subtitle)
 
         self.cards_grid = QGridLayout()
         self.cards: dict[str, QLabel] = {}
@@ -38,9 +46,13 @@ class DashboardPage(QWidget):
         self.series = QPieSeries()
         self.chart.addSeries(self.series)
         self.chart.setTitle("Розподіл документів за категоріями")
+        self.chart.setTitleFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
         self.chart.legend().setVisible(True)
+        self.chart.legend().setLabelColor("#94A3B8")
+        self.chart.setAnimationOptions(QChart.AnimationOption.SeriesAnimations)
 
         self.chart_view = QChartView(self.chart)
+        self.chart_view.setObjectName("card")
         self.layout.addWidget(self.chart_view)
 
     def update_stats(self, stats: dict[str, int]) -> None:

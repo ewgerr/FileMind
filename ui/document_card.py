@@ -18,6 +18,7 @@ def _fmt_size(size: int) -> str:
 
 class DocumentCard(QFrame):
     open_requested = Signal(dict)
+    preview_requested = Signal(dict)
     reveal_requested = Signal(dict)
     copy_requested = Signal(dict)
     favorite_requested = Signal(dict)
@@ -83,3 +84,7 @@ class DocumentCard(QFrame):
             return datetime.fromisoformat(iso).strftime("%Y-%m-%d %H:%M")
         except Exception:
             return iso
+
+    def mousePressEvent(self, event) -> None:
+        self.preview_requested.emit(self.data)
+        super().mousePressEvent(event)

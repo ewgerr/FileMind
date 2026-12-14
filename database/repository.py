@@ -309,6 +309,43 @@ class Repository:
             (limit,),
         ).fetchall()
 
+    def timeline_distribution(self) -> list[tuple[str, int]]:
+        rows = self.conn.execute(
+            """
+            SELECT SUBSTR(COALESCE(modified_at, created_at), 1, 7) AS period, COUNT(*) AS cnt
+            FROM documents
+            WHERE COALESCE(modified_at, created_at) IS NOT NULL
+            GROUP BY period
+            ORDER BY period DESC
+            """
+        ).fetchall()
+        return [(r["period"], r["cnt"]) for r in rows if r["period"]]
+
+    def export_rows(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            """
+            SELECT
+                d.id,
+                d.file_name,
+                d.path,
+                d.extension,
+                d.size,
+                d.created_at,
+                d.modified_at,
+                d.pages,
+                d.words,
+                d.description,
+                c.name AS category,
+                d.tags_text,
+                d.sha256,
+                d.status,
+                d.last_scanned_at
+            FROM documents d
+            LEFT JOIN categories c ON c.id = d.category_id
+            ORDER BY d.modified_at DESC
+            """
+        ).fetchall()
+
     def mark_missing_outside(self, scanned_roots: list[str], seen_normalized_paths: set[str]) -> None:
         docs = self.conn.execute("SELECT id, normalized_path FROM documents").fetchall()
         scanned_roots_lower = [str(Path(r)).lower() for r in scanned_roots]

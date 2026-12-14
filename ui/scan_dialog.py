@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QProgressBar, QVBoxLayout
 
 
@@ -28,15 +28,19 @@ class ScanDialog(QDialog):
         self.pause_btn = QPushButton("Пауза")
         self.resume_btn = QPushButton("Продовжити")
         self.stop_btn = QPushButton("Зупинити")
+        self.close_btn = QPushButton("Закрити")
         self.resume_btn.setEnabled(False)
+        self.close_btn.setEnabled(False)
 
         self.pause_btn.clicked.connect(self._pause)
         self.resume_btn.clicked.connect(self._resume)
         self.stop_btn.clicked.connect(self.stop_clicked.emit)
+        self.close_btn.clicked.connect(self.accept)
 
         btns.addWidget(self.pause_btn)
         btns.addWidget(self.resume_btn)
         btns.addWidget(self.stop_btn)
+        btns.addWidget(self.close_btn)
 
         layout.addWidget(self.status_label)
         layout.addWidget(self.current_dir_label)
@@ -62,3 +66,13 @@ class ScanDialog(QDialog):
 
     def update_status(self, text: str) -> None:
         self.status_label.setText(text)
+
+    def finish_and_close(self, summary: str) -> None:
+        self.update_status(summary)
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1)
+        self.pause_btn.setEnabled(False)
+        self.resume_btn.setEnabled(False)
+        self.stop_btn.setEnabled(False)
+        self.close_btn.setEnabled(True)
+        QTimer.singleShot(900, self.accept)

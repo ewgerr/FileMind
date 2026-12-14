@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 
 from PySide6.QtWidgets import QApplication
@@ -15,6 +16,10 @@ from workers.indexing_worker import IndexingWorker
 
 class Application:
     def __init__(self) -> None:
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+        os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
+        os.environ.setdefault("QT_SCALE_FACTOR_ROUNDING_POLICY", "PassThrough")
+
         self.app = QApplication(sys.argv)
         self.app.setApplicationName(APP_NAME)
 
@@ -40,7 +45,7 @@ class Application:
     def run(self) -> int:
         roots = self.window._get_scan_roots()
         self.monitor.start(roots)
-        self.window.show()
+        self.window.showMaximized()
         code = self.app.exec()
         self.monitor.stop()
         return code

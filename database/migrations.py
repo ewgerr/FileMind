@@ -135,6 +135,7 @@ def run_migrations(conn: sqlite3.Connection) -> None:
         "full_text_indexing": "1",
         "category_rules": "{}",
         "last_scan_roots": "[]",
+        "tesseract_path": "",
     }
     for key, value in defaults.items():
         conn.execute(

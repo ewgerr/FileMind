@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QDateEdit,
@@ -20,7 +22,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-        QSpinBox,
+    QSpinBox,
     QScrollArea,
     QSplitter,
     QStackedWidget,
@@ -29,11 +31,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from openpyxl import Workbook
 
 from config import LIGHT_THEME, PAGE_SIZE
+from core.ai_assistant import LocalAIAssistant
 from core.duplicate_finder import DuplicateFinder
 from core.scanner import FileScanner
 from database.repository import Repository
+from ui.chat_page import ChatPage
 from ui.dashboard import DashboardPage
 from ui.document_card import DocumentCard
 from ui.document_table import DocumentTable
@@ -41,6 +46,7 @@ from ui.preview_panel import PreviewPanel
 from ui.scan_dialog import ScanDialog
 from ui.settings_page import SettingsPage
 from ui.sidebar import Sidebar
+from ui.timeline_page import TimelinePage
 from utils.logger import get_logger
 from workers.scan_worker import ScanWorker
 
@@ -49,6 +55,7 @@ class MainWindow(QMainWindow):
     def __init__(self, repository: Repository):
         super().__init__()
         self.repository = repository
+        self.ai = LocalAIAssistant(repository)
         self.log = get_logger("main-window")
         self.current_offset = 0
         self.current_extension: str | None = None
@@ -68,6 +75,8 @@ class MainWindow(QMainWindow):
         self.current_view_mode = "table"
         self.scan_worker: ScanWorker | None = None
         self.scan_dialog: ScanDialog | None = None
+        self.duplicate_groups_data: list[dict] = []
+        self.duplicate_files_data: list[dict] = []
 
         self.setWindowTitle("FileMind")
         self.resize(1500, 900)
@@ -75,20 +84,36 @@ class MainWindow(QMainWindow):
         self._create_layout()
         self._create_menu()
         self._load_settings()
+        self._apply_responsive_geometry()
         self.refresh_all()
+
+    def _apply_responsive_geometry(self) -> None:
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        rect = screen.availableGeometry()
+        w = max(1200, int(rect.width() * 0.88))
+        h = max(760, int(rect.height() * 0.88))
+        self.resize(min(w, rect.width()), min(h, rect.height()))
+        self.move(rect.center() - self.rect().center())
 
     def _create_layout(self) -> None:
         wrapper = QWidget()
         root = QHBoxLayout(wrapper)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(10)
 
         self.sidebar = Sidebar()
-        self.sidebar.setFixedWidth(220)
+        self.sidebar.setMinimumWidth(200)
+        self.sidebar.setMaximumWidth(280)
         self.sidebar.page_changed.connect(self._on_page_changed)
 
         center = QWidget()
         center_layout = QVBoxLayout(center)
 
         top_bar = QHBoxLayout()
+        title = QLabel("FileMind")
+        title.setStyleSheet("font-size: 15pt; font-weight: 700;")
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Глобальний пошук за назвою, вмістом, шляхом, категорією, тегами...")
         self.search_input.textChanged.connect(self._on_search)
@@ -100,8 +125,13 @@ class MainWindow(QMainWindow):
         self.select_roots_btn = QPushButton("Джерела сканування")
         self.select_roots_btn.clicked.connect(self._select_scan_roots)
 
+        self.export_btn = QPushButton("Експорт в Excel")
+        self.export_btn.clicked.connect(self._export_to_excel)
+
+        top_bar.addWidget(title)
         top_bar.addWidget(self.search_input)
         top_bar.addWidget(self.select_roots_btn)
+        top_bar.addWidget(self.export_btn)
         top_bar.addWidget(self.scan_button)
 
         self.pages = QStackedWidget()
@@ -109,17 +139,24 @@ class MainWindow(QMainWindow):
         self.dashboard_page = DashboardPage()
         self.documents_page = self._build_documents_page()
         self.duplicates_page = self._build_duplicates_page()
+        self.timeline_page = TimelinePage()
         self.categories_page = self._build_categories_page()
+        self.chat_page = ChatPage()
         self.settings_page = SettingsPage()
 
         self.settings_page.clear_index_requested.connect(self._clear_index)
         self.settings_page.theme_changed.connect(self._apply_theme)
         self.settings_page.fulltext_changed.connect(self._toggle_fulltext)
+        self.settings_page.tesseract_path_changed.connect(self._set_tesseract_path)
+        self.settings_page.tesseract_check_requested.connect(self._check_tesseract)
+        self.chat_page.ask_requested.connect(self._ask_ai_chat)
 
         self.pages.addWidget(self.dashboard_page)
         self.pages.addWidget(self.documents_page)
         self.pages.addWidget(self.duplicates_page)
+        self.pages.addWidget(self.timeline_page)
         self.pages.addWidget(self.categories_page)
+        self.pages.addWidget(self.chat_page)
         self.pages.addWidget(self.settings_page)
 
         center_layout.addLayout(top_bar)
@@ -231,6 +268,8 @@ class MainWindow(QMainWindow):
         split.addWidget(self.docs_stack)
         split.addWidget(self.preview)
         split.setSizes([1000, 450])
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
 
         pager = QHBoxLayout()
         self.prev_btn = QPushButton("← Попередня")
@@ -253,9 +292,49 @@ class MainWindow(QMainWindow):
     def _build_duplicates_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
+
+        hint = QLabel("Оберіть групу дубліката, щоб побачити всі файли. Видалення виконується вручну та лише після підтвердження.")
+        hint.setStyleSheet("color: #94A3B8;")
+        layout.addWidget(hint)
+
         self.duplicates_table = QTableWidget(0, 4)
         self.duplicates_table.setHorizontalHeaderLabels(["SHA-256", "Кількість", "Розмір файлу", "Потенційно зайнято"])
-        layout.addWidget(self.duplicates_table)
+        self.duplicates_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.duplicates_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.duplicates_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.duplicates_table.itemSelectionChanged.connect(self._on_duplicate_group_selected)
+
+        self.duplicate_files_table = QTableWidget(0, 4)
+        self.duplicate_files_table.setHorizontalHeaderLabels(["ID", "Назва", "Шлях", "Розмір"])
+        self.duplicate_files_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.duplicate_files_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.duplicate_files_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.duplicate_files_table.cellDoubleClicked.connect(self._open_selected_duplicate)
+
+        actions = QHBoxLayout()
+        self.dup_open_btn = QPushButton("Відкрити")
+        self.dup_reveal_btn = QPushButton("Показати у Провіднику")
+        self.dup_delete_btn = QPushButton("Видалити вибраний файл")
+        self.dup_delete_btn.setObjectName("accent")
+
+        self.dup_open_btn.clicked.connect(self._open_selected_duplicate)
+        self.dup_reveal_btn.clicked.connect(self._reveal_selected_duplicate)
+        self.dup_delete_btn.clicked.connect(self._delete_selected_duplicate)
+
+        actions.addWidget(self.dup_open_btn)
+        actions.addWidget(self.dup_reveal_btn)
+        actions.addWidget(self.dup_delete_btn)
+        actions.addStretch(1)
+
+        split = QSplitter()
+        split.addWidget(self.duplicates_table)
+        split.addWidget(self.duplicate_files_table)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        split.setSizes([500, 900])
+
+        layout.addWidget(split)
+        layout.addLayout(actions)
         return page
 
     def _build_categories_page(self) -> QWidget:
@@ -305,6 +384,11 @@ class MainWindow(QMainWindow):
         fulltext = self.repository.get_setting("full_text_indexing", "1") == "1"
         self.settings_page.set_fulltext(fulltext)
 
+        tesseract_path = self.repository.get_setting("tesseract_path", "")
+        self.settings_page.set_tesseract_path(tesseract_path)
+        self._set_tesseract_path(tesseract_path, save=False)
+        self._check_tesseract()
+
         self._apply_theme(theme)
 
     def _apply_theme(self, theme: str) -> None:
@@ -318,6 +402,35 @@ class MainWindow(QMainWindow):
 
     def _toggle_fulltext(self, enabled: bool) -> None:
         self.repository.set_setting("full_text_indexing", "1" if enabled else "0")
+
+    def _set_tesseract_path(self, path: str, save: bool = True) -> None:
+        value = (path or "").strip()
+        if save:
+            self.repository.set_setting("tesseract_path", value)
+
+        if value:
+            os.environ["FILEMIND_TESSERACT_CMD"] = value
+        else:
+            os.environ.pop("FILEMIND_TESSERACT_CMD", None)
+
+    def _check_tesseract(self) -> None:
+        configured = self.repository.get_setting("tesseract_path", "").strip()
+        if configured:
+            p = Path(configured)
+            if p.exists() and p.name.lower() == "tesseract.exe":
+                self.settings_page.set_tesseract_status("OCR: tesseract.exe знайдено", ok=True)
+            else:
+                self.settings_page.set_tesseract_status("OCR: шлях некоректний", ok=False)
+            return
+
+        found = shutil.which("tesseract")
+        if found:
+            self.settings_page.set_tesseract_status(f"OCR: знайдено в PATH ({found})", ok=True)
+        else:
+            self.settings_page.set_tesseract_status(
+                "OCR: не знайдено. Вкажіть шлях до tesseract.exe у налаштуваннях.",
+                ok=False,
+            )
 
     def _select_scan_roots(self) -> None:
         choice, ok = QInputDialog.getItem(
@@ -374,6 +487,10 @@ class MainWindow(QMainWindow):
         return [Path(p) for p in roots]
 
     def _start_scan(self) -> None:
+        if self.scan_worker and self.scan_worker.isRunning():
+            QMessageBox.information(self, "FileMind", "Сканування вже виконується.")
+            return
+
         roots = self._get_scan_roots()
         if not roots:
             QMessageBox.warning(self, "FileMind", "Немає доступних джерел сканування.")
@@ -381,26 +498,36 @@ class MainWindow(QMainWindow):
 
         self.scan_dialog = ScanDialog()
         self.scan_worker = ScanWorker(self.repository, roots, self)
+        self.scan_button.setEnabled(False)
 
         self.scan_worker.progress.connect(self.scan_dialog.update_progress)
         self.scan_worker.status.connect(self.scan_dialog.update_status)
         self.scan_worker.finished_scan.connect(self._on_scan_finished)
+        self.scan_worker.finished.connect(self._cleanup_scan_resources)
 
         self.scan_dialog.pause_clicked.connect(self.scan_worker.pause_scan)
         self.scan_dialog.resume_clicked.connect(self.scan_worker.resume_scan)
         self.scan_dialog.stop_clicked.connect(self.scan_worker.stop_scan)
+        self.scan_dialog.rejected.connect(self._on_scan_dialog_closed)
 
         self.scan_worker.start()
         self.scan_dialog.exec()
 
     def _on_scan_finished(self, stats: dict) -> None:
         if self.scan_dialog:
-            self.scan_dialog.update_status(
+            self.scan_dialog.finish_and_close(
                 f"Готово: scanned={stats.get('scanned_files', 0)}, indexed={stats.get('indexed_files', 0)}, failed={stats.get('failed_files', 0)}"
             )
-            self.scan_dialog.progress.setRange(0, 1)
-            self.scan_dialog.progress.setValue(1)
         self.refresh_all()
+
+    def _on_scan_dialog_closed(self) -> None:
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_worker.stop_scan()
+
+    def _cleanup_scan_resources(self) -> None:
+        self.scan_button.setEnabled(True)
+        self.scan_worker = None
+        self.scan_dialog = None
 
     def _on_page_changed(self, page: str) -> None:
         mapping = {
@@ -412,8 +539,10 @@ class MainWindow(QMainWindow):
             "Обране": 1,
             "Нещодавні": 1,
             "Дублікати": 2,
-            "Категорії": 3,
-            "Налаштування": 4,
+            "Часова шкала": 3,
+            "Категорії": 4,
+            "AI-чат": 5,
+            "Налаштування": 6,
         }
         self.pages.setCurrentIndex(mapping.get(page, 0))
 
@@ -435,6 +564,7 @@ class MainWindow(QMainWindow):
         self.current_offset = 0
         self.refresh_documents()
         self.refresh_duplicates()
+        self.refresh_timeline()
 
     def _on_search(self, text: str) -> None:
         self.current_search = text.strip()
@@ -491,16 +621,21 @@ class MainWindow(QMainWindow):
         self.refresh_dashboard()
         self.refresh_documents()
         self.refresh_duplicates()
+        self.refresh_timeline()
+
+    def refresh_timeline(self) -> None:
+        self.timeline_page.update_timeline(self.repository.timeline_distribution())
 
     def refresh_dashboard(self) -> None:
         self.dashboard_page.update_stats(self.repository.stats())
         self.dashboard_page.update_distribution(self.repository.category_distribution())
 
     def refresh_documents(self) -> None:
+        smart_query = self.ai.smart_fts_query(self.current_search) if self.current_search else ""
         extension = self.current_extension
         if extension == "word":
             rows_doc = self.repository.query_documents(
-                search=self.current_search,
+                search=smart_query,
                 extension=".doc",
                 category_id=self.current_category_id,
                 path_prefix=self.current_path_prefix,
@@ -518,7 +653,7 @@ class MainWindow(QMainWindow):
                 sort_order=self.current_order,
             )
             rows_docx = self.repository.query_documents(
-                search=self.current_search,
+                search=smart_query,
                 extension=".docx",
                 category_id=self.current_category_id,
                 path_prefix=self.current_path_prefix,
@@ -539,7 +674,7 @@ class MainWindow(QMainWindow):
             rows = rows[:PAGE_SIZE]
         else:
             rows = self.repository.query_documents(
-                search=self.current_search,
+                search=smart_query,
                 extension=extension,
                 category_id=self.current_category_id,
                 path_prefix=self.current_path_prefix,
@@ -562,6 +697,8 @@ class MainWindow(QMainWindow):
 
         if docs:
             self.preview.set_document(docs[0])
+        else:
+            self.preview.clear_preview()
 
         self._render_cards(docs)
         page_num = self.current_offset // PAGE_SIZE + 1
@@ -572,6 +709,7 @@ class MainWindow(QMainWindow):
     def refresh_duplicates(self) -> None:
         finder = DuplicateFinder(self.repository)
         groups = finder.find_groups()
+        self.duplicate_groups_data = groups
 
         self.duplicates_table.setRowCount(len(groups))
         for r, group in enumerate(groups):
@@ -579,6 +717,83 @@ class MainWindow(QMainWindow):
             self.duplicates_table.setItem(r, 1, QTableWidgetItem(str(group["count"])))
             self.duplicates_table.setItem(r, 2, QTableWidgetItem(str(group["size"])))
             self.duplicates_table.setItem(r, 3, QTableWidgetItem(str(group["wasted_bytes"])))
+
+        self.duplicate_files_data = []
+        self.duplicate_files_table.setRowCount(0)
+        if groups:
+            self.duplicates_table.selectRow(0)
+
+    def _on_duplicate_group_selected(self) -> None:
+        row = self.duplicates_table.currentRow()
+        if row < 0 or row >= len(self.duplicate_groups_data):
+            self.duplicate_files_data = []
+            self.duplicate_files_table.setRowCount(0)
+            return
+
+        files = self.duplicate_groups_data[row].get("files", [])
+        self.duplicate_files_data = files
+        self.duplicate_files_table.setRowCount(len(files))
+        for r, f in enumerate(files):
+            self.duplicate_files_table.setItem(r, 0, QTableWidgetItem(str(f.get("id", ""))))
+            self.duplicate_files_table.setItem(r, 1, QTableWidgetItem(str(f.get("file_name", ""))))
+            self.duplicate_files_table.setItem(r, 2, QTableWidgetItem(str(f.get("path", ""))))
+            self.duplicate_files_table.setItem(r, 3, QTableWidgetItem(str(f.get("size", 0))))
+
+        if files:
+            self.duplicate_files_table.selectRow(0)
+
+    def _selected_duplicate_file(self) -> dict | None:
+        row = self.duplicate_files_table.currentRow()
+        if row < 0 or row >= len(self.duplicate_files_data):
+            return None
+        return self.duplicate_files_data[row]
+
+    def _open_selected_duplicate(self, *_args) -> None:
+        file_data = self._selected_duplicate_file()
+        if not file_data:
+            return
+        self._open_document(file_data)
+
+    def _reveal_selected_duplicate(self) -> None:
+        file_data = self._selected_duplicate_file()
+        if not file_data:
+            return
+        self._reveal_document(file_data)
+
+    def _delete_selected_duplicate(self) -> None:
+        file_data = self._selected_duplicate_file()
+        if not file_data:
+            QMessageBox.information(self, "FileMind", "Оберіть файл дубліката для видалення.")
+            return
+
+        path = str(file_data.get("path", ""))
+        if not path:
+            QMessageBox.warning(self, "FileMind", "Шлях до файла відсутній.")
+            return
+
+        confirm = QMessageBox.question(
+            self,
+            "Підтвердження видалення",
+            f"Видалити файл?\n\n{path}\n\nДія незворотна.",
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            QMessageBox.warning(self, "Помилка", f"Не вдалося видалити файл: {exc}")
+            return
+
+        doc_id = file_data.get("id")
+        if doc_id is not None:
+            self.repository.conn.execute("DELETE FROM documents WHERE id = ?", (int(doc_id),))
+            self.repository.conn.commit()
+
+        QMessageBox.information(self, "FileMind", "Файл видалено.")
+        self.refresh_all()
 
     def _render_cards(self, docs: list[dict]) -> None:
         while self.cards_layout.count() > 0:
@@ -671,12 +886,16 @@ class MainWindow(QMainWindow):
 
     def _bind_doc_actions(self, widget) -> None:
         widget.open_requested.connect(self._open_document)
+        widget.preview_requested.connect(self._preview_document)
         widget.reveal_requested.connect(self._reveal_document)
         widget.copy_requested.connect(self._copy_path)
         widget.favorite_requested.connect(self._toggle_favorite)
         widget.info_requested.connect(self._show_info)
         widget.category_requested.connect(self._change_category)
         widget.tags_requested.connect(self._edit_tags)
+
+    def _preview_document(self, doc: dict) -> None:
+        self.preview.set_document(doc)
 
     def _open_document(self, doc: dict) -> None:
         try:
@@ -699,7 +918,83 @@ class MainWindow(QMainWindow):
         self.repository.set_favorite(doc_id, enabled)
         self.refresh_documents()
 
+    def _export_to_excel(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Зберегти каталог",
+            "filemind_catalog.xlsx",
+            "Excel (*.xlsx)",
+        )
+        if not path:
+            return
+
+        try:
+            rows = self.repository.export_rows()
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "FileMind"
+            headers = [
+                "ID",
+                "Назва",
+                "Шлях",
+                "Тип",
+                "Розмір",
+                "Створено",
+                "Змінено",
+                "Сторінок",
+                "Слів",
+                "Опис",
+                "Категорія",
+                "Теги",
+                "SHA-256",
+                "Статус",
+                "Останнє сканування",
+            ]
+            ws.append(headers)
+            for r in rows:
+                ws.append(
+                    [
+                        r["id"],
+                        r["file_name"],
+                        r["path"],
+                        r["extension"],
+                        r["size"],
+                        r["created_at"],
+                        r["modified_at"],
+                        r["pages"],
+                        r["words"],
+                        r["description"],
+                        r["category"],
+                        r["tags_text"],
+                        r["sha256"],
+                        r["status"],
+                        r["last_scanned_at"],
+                    ]
+                )
+
+            wb.save(path)
+            QMessageBox.information(self, "FileMind", f"Експорт завершено:\n{path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Помилка", f"Не вдалося експортувати: {exc}")
+
+    def _ask_ai_chat(self, question: str) -> None:
+        answer = self.ai.answer_question(question)
+        self.chat_page.set_answer(answer)
+
     def _show_info(self, doc: dict) -> None:
+        similar_txt = ""
+        try:
+            doc_id = int(doc.get("id", 0))
+            if doc_id:
+                similar = self.ai.find_similar_documents(doc_id, limit=3)
+                if similar:
+                    lines = ["\n\nСхожі документи:"]
+                    for s in similar:
+                        lines.append(f"- {s.get('file_name')} | схожість: {s.get('similarity')}")
+                    similar_txt = "\n".join(lines)
+        except Exception:
+            similar_txt = ""
+
         txt = (
             f"Назва: {doc.get('file_name')}\n"
             f"Шлях: {doc.get('path')}\n"
@@ -711,6 +1006,7 @@ class MainWindow(QMainWindow):
             f"Слів: {doc.get('words')}\n"
             f"SHA-256: {doc.get('sha256')}\n"
             f"Статус: {doc.get('status')}"
+            f"{similar_txt}"
         )
         QMessageBox.information(self, "Інформація про документ", txt)
 
